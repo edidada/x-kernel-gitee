@@ -1,0 +1,39 @@
+[package]
+name = "kext4"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Checked ext4 storage core for X-Kernel"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+categories = ["filesystem", "no-std"]
+
+[features]
+default = []
+times = []
+
+[dependencies]
+kalloc-types.workspace = true
+bitflags.workspace = true
+crc.workspace = true
+block = { workspace = true }
+iov_iter.workspace = true
+kcred.workspace = true
+kprocess.workspace = true
+kerrno.workspace = true
+klogger.workspace = true
+kquota.workspace = true
+macros.workspace = true
+ksync.workspace = true
+kspin.workspace = true
+kworkng.workspace = true
+ktask.workspace = true
+kvfs.workspace = true
+pagecache.workspace = true
+ktime.workspace = true
+ktime_types = { workspace = true }
+unittest = { workspace = true }
+
+[lints]
+workspace = true

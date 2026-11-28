@@ -1,0 +1,23 @@
+[package]
+name = "inputdev"
+description = "Input subsystem (/dev/input/eventN)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[dependencies]
+kalloc-types.workspace = true
+bitmaps = { version = "3.2.1", default-features = false }
+kclass = { workspace = true, features = ["input"] }
+kdevice = { workspace = true }
+ksync.workspace = true
+ktime.workspace = true
+ktime_types.workspace = true
+kworkng.workspace = true
+lazyinit.workspace = true
+log.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

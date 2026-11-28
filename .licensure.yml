@@ -1,0 +1,21 @@
+change_in_place: true
+# Preserve upstream licensing in the separately maintained dependency.
+excludes: ["(^|/)vendor/(x2apic|arm_pl011|uart_16550|kvirtiodrivers|arm-gic-driver|acpi)/"]
+
+licenses:
+  - files: any
+    ident: Apache-2.0
+    authors:
+      - name: KylinSoft Co., Ltd.
+    template: |
+      SPDX-License-Identifier: [ident]
+      Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+      See LICENSES for license details.
+    unwrap_text: false
+
+comments:
+  - extension: rs
+    commenter:
+      type: line
+      comment_char: "//"
+      trailing_lines: 1

@@ -1,0 +1,89 @@
+[package]
+name = "ksyscall"
+description = "Kernel syscall crate for X-Kernel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[features]
+cgroup2 = ["dep:cgroup2fs"]
+ebpf = ["dep:posix-bpf", "posix-bpf/cgroup2"]
+vsock = ["posix-net/vsock"]
+tipc = ["dep:tipc", "posix-process/tipc"]
+tee = [
+    "dep:tee_kernel",
+    "dep:tee_task_iface",
+    "kprocess/tee",
+    "posix-process/tee",
+    "tipc?/tee",
+]
+dynamic_apploader = ["posix-process/dynamic_apploader"]
+tee_ta_sign = ["tee_task_iface?/tee_ta_sign"]
+
+[package.metadata.cargo-shear]
+# kaddr_layout, kspin and unittest_support are used by cfg(unittest) fixtures
+# under ut-tests/ (including exec_lifecycle), which cargo-shear ignores.
+ignored = ["kaddr_layout", "kspin", "unittest_support"]
+
+[dependencies]
+pipefs.workspace = true
+kalloc.workspace = true
+karch.workspace = true
+kcpu_id_map.workspace = true
+kaddr_layout.workspace = true
+kfd_objects.workspace = true
+kfutex.workspace = true
+kbuild_config = { workspace = true }
+kcred.workspace = true
+kerrno.workspace = true
+kio.workspace = true
+khal.workspace = true
+ktime_types.workspace = true
+ktime.workspace = true
+klogger.workspace = true
+kns.workspace = true
+knet.workspace = true
+kpoll.workspace = true
+ktask.workspace = true
+ktimer.workspace = true
+bitflags.workspace = true
+linux-raw-sys = { workspace = true, features = ["general", "ioctl", "loop_device"] }
+kprocess.workspace = true
+kcgroup.workspace = true
+kseccomp.workspace = true
+krlimit.workspace = true
+ksignal.workspace = true
+kspin.workspace = true
+memaddr.workspace = true
+memspace.workspace = true
+osvm.workspace = true
+linux_sysno.workspace = true
+tee_kernel = { workspace = true, optional = true }
+tee_task_iface = { workspace = true, optional = true }
+tipc = { workspace = true, optional = true }
+kexec.workspace = true
+kuaccess.workspace = true
+ktty.workspace = true
+kvfs.workspace = true
+cgroup2fs = { workspace = true, optional = true }
+kasyncio.workspace = true
+entropy.workspace = true
+posix-fs.workspace = true
+posix-bpf = { workspace = true, optional = true }
+posix-ipc.workspace = true
+posix-mm.workspace = true
+posix-net.workspace = true
+posix-process.workspace = true
+posix-types.workspace = true
+num_enum = { version = "0.7", default-features = false }
+unittest.workspace = true
+unittest_support.workspace = true
+
+[target.'cfg(any(target_arch = "riscv64", target_arch = "x86_64"))'.dependencies]
+kcpu.workspace = true
+
+[lints]
+workspace = true

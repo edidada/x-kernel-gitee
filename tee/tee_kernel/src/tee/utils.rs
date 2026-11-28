@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+// See LICENSES for license details.
+
+use alloc::{format, string::String};
+
+#[inline]
+pub(super) const fn bit32(nr: u32) -> u32 {
+    1u32 << nr
+}
+
+#[inline]
+pub(super) const fn bit(nr: u32) -> u32 {
+    bit32(nr)
+}
+
+#[cfg(unittest)]
+#[inline]
+pub(crate) fn shift_u32(v: u32, shift: u32) -> u32 {
+    v << shift
+}
+
+#[macro_export]
+macro_rules! container_of {
+    ($ptr:expr, $type:ty, $member:ident) => {{
+        let ptr = $ptr as *const _;
+        (ptr as usize - core::mem::offset_of!($type, $member)) as *mut $type
+    }};
+}
+
+#[macro_export]
+macro_rules! member_size {
+    ($type:ty, $member:ident) => {
+        core::mem::offset_of!($type, $member)
+    };
+}
+
+pub(super) fn roundup_u<
+    T: Copy
+        + core::ops::Add<Output = T>
+        + core::ops::Sub<Output = T>
+        + core::ops::BitAnd<Output = T>
+        + core::ops::Not<Output = T>
+        + From<u8>,
+>(
+    v: T,
+    size: T,
+) -> T {
+    (v + (size - T::from(1))) & !(size - T::from(1))
+}
+
+pub(super) fn slice_fmt(data: &[u8]) -> String {
+    let min_len: usize = 128;
+    let len = data.len();
+    let show_len = len.min(min_len);
+
+    format!("len: 0x{:X}, ", len,)
+        + "data: "
+        + &hex::encode_upper(&data[..show_len])
+        + if len > min_len { "..." } else { "" }
+}
+
+/// Fill `data` from the kernel entropy pool (same source as TEE crypto RNG).
+#[cfg(feature = "csv_huk_key")]
+pub(crate) fn random_bytes(data: &mut [u8]) {
+    entropy::fill_random(data);
+}
+
+unittest::path_mod_test!(pub(super) mod tests_utils, "../../ut-tests/tee/utils/tests_utils.rs");

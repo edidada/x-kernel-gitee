@@ -1,0 +1,25 @@
+[package]
+name = "klockstat"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Kernel lock contention statistics"
+
+[features]
+default = []
+stats = ["dep:klockstat-macros", "dep:klazy", "dep:karch"]
+
+[dependencies]
+linkme.workspace = true
+klockstat-macros = { workspace = true, optional = true }
+klazy = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "none")'.dependencies]
+karch = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,38 @@
+[package]
+name = "ktracing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.cargo-shear]
+# Used by the kernel tests loaded through unittest::path_mod_test! in ut-tests/.
+ignored = ["kcompletion", "ktime_types"]
+
+[features]
+smp = []
+tracepoint = []
+
+[dependencies]
+ktracepoint = { workspace = true }
+karch = { workspace = true }
+khal = { workspace = true }
+static-keys = { workspace = true }
+kspin = { workspace = true }
+klazy = { workspace = true }
+lock_api = { workspace = true }
+log.workspace = true
+memspace = { workspace = true }
+memaddr = { workspace = true }
+ktask = { workspace = true }
+kcompletion = { workspace = true }
+ktime_types = { workspace = true }
+unittest = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "klogger"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Kernel logger implementation"
+license.workspace = true
+
+[features]
+std = ["dep:chrono"]
+default = []
+
+[dependencies]
+kiface-logging-api.workspace = true
+cfg-if.workspace = true
+chrono = { workspace = true, default-features = true, optional = true }
+kspin.workspace = true
+log.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

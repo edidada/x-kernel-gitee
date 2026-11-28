@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
+// See LICENSES for license details.
+
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use ::core::net::SocketAddr;
+use kerrno::{KError, KResult, LinuxError, k_bail};
+use kio::prelude::*;
+use kpoll::{IoEvents, PollContext, PollRegisterError, Pollable};
+
+use super::{
+    IPV4_HEADER_LEN, UDP_HEADER_LEN, UDP_MAX_PAYLOAD_LEN,
+    output::{ipv4_pair, write_udp_header},
+    pcb::{RecvMode, UdpDatagram, UdpPcb},
+    registry,
+    state::UdpSocketState,
+};
+use crate::{
+    AncillaryData, ConnectOptions, KernelAncillaryData, QueueLengths, RecvFlags, RecvOptions,
+    SERVICE, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketOps,
+    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+    ip::{IpAddress, IpEndpoint, Ipv4Address},
+    ipv4,
+    options::{Configurable, GetSocketOption, OptionHandled, SetSocketOption},
+    poller::{PollReason, network_poller},
+    udp_err::QueuedUdpError,
+};
+
+const IP_PMTUDISC_DONT: u8 = 0;
+const IP_PMTUDISC_WANT: u8 = 1;
+const IP_PMTUDISC_DO: u8 = 2;
+const IP_PMTUDISC_PROBE: u8 = 3;
+const IP_PMTUDISC_INTERFACE: u8 = 4;
+const IP_PMTUDISC_OMIT: u8 = 5;
+
+struct RecvErrorMsg<'a> {
+    data: &'a mut [u8],
+    from: Option<&'a mut SocketAddrEx>,
+    flags: RecvFlags,
+    ancillary: Option<&'a mut Vec<AncillaryData>>,
+    out_flags: Option<&'a mut RecvFlags>,
+}
+
+/// A UDP socket that provides POSIX-like APIs.
+pub struct UdpSocket {
+    pub(super) pcb: Arc<UdpPcb>,
+    /// Network namespace captured when the socket was created; low-port bind
+    /// authorization is evaluated against its owner.
+    net_ns: Option<Arc<kns::NetNamespace>>,
+}
+
+impl UdpSocket {
+    /// Creates a new UDP socket.
+    #[expect(
+        clippy::new_without_default,
+        reason = "CG-024-lint-exceptions: clippy::new_without_default: Creating a socket \
+                  initializes the UDP registry and allocates a PCB rather than representing a \
+                  default value"
+    )]
+    pub fn new() -> Self {
+        Self::new_with_net_ns(None)
+    }
+
+    /// Creates a UDP socket fixed to `net_ns`.
+    pub fn new_in(net_ns: Arc<kns::NetNamespace>) -> Self {
+        Self::new_with_net_ns(Some(net_ns))
+    }
+
+    fn new_with_net_ns(net_ns: Option<Arc<kns::NetNamespace>>) -> Self {
+        registry::init_udp_registry();
+        let state = UdpSocketState::new();
+        Self {
+            pcb: UdpPcb::new(state),
+            net_ns,
+        }
+    }
+
+    /// Returns the network namespace recorded at creation.
+    pub fn net_ns(&self) -> Option<&Arc<kns::NetNamespace>> {
+        self.net_ns.as_ref()
+    }
+
+    pub(super) fn state(&self) -> &Arc<UdpSocketState> {
+        &self.pcb.state
+    }
+
+    pub(crate) fn send_datagram_now(
+        &self,
+        remote_addr: SocketAddr,
+        payload: &[u8],
+    ) -> KResult<usize> {
+        SocketOps::send(
+            self,
+            payload,
+            SendOptions {
+                to: Some(SocketAddrEx::Ip(remote_addr)),
+                flags: SendFlags::DONT_WAIT,
+                ancillary: Vec::new(),
+                sender_credentials: None,
+                opener_cred: None,
+            },
+        )
+    }
+
+    pub(crate) fn recv_datagram_now(&self, buf: &mut [u8]) -> KResult<Option<(usize, SocketAddr)>> {
+        let mut from = SocketAddrEx::Unspecified;
+        match SocketOps::recv(
+            self,
+            &mut buf[..],
+            RecvOptions {
+                from: Some(&mut from),
+                flags: RecvFlags::DONT_WAIT,
+                ancillary: None,
+                out_flags: None,
+                ancillary_discarded: None,
+            },
+        ) {
+            Ok(len) => Ok(Some((len, from.into_ip()?))),
+            Err(KError::WouldBlock) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn remote_endpoint(&self) -> KResult<(IpEndpoint, IpAddress)> {
+        self.state().peer_endpoint().ok_or(KError::NotConnected)
+    }
+
+    fn bind_endpoint(&self, local_endpoint: IpEndpoint) -> KResult {
+        if self.state().local_endpoint().is_some() {
+            k_bail!(InvalidInput, "already bound");
+        }
+
+        let reuse_address = self.state().reuse_address();
+        registry::bind_udp_pcb(self.pcb.clone(), local_endpoint, reuse_address)?;
+        let endpoint = registry::listen_endpoint(local_endpoint);
+
+        info!("UDP socket: bound on {}", endpoint);
+        Ok(())
+    }
+
+    fn bind_ephemeral(&self) -> KResult {
+        if self.state().local_endpoint().is_some() {
+            k_bail!(InvalidInput, "already bound");
+        }
+
+        let reuse_address = self.state().reuse_address();
+        let endpoint = registry::bind_udp_auto_ephemeral_pcb(
+            self.pcb.clone(),
+            Ipv4Address::UNSPECIFIED.into(),
+            reuse_address,
+        )?;
+
+        info!(
+            "UDP socket: bound on {}",
+            registry::listen_endpoint(endpoint)
+        );
+        Ok(())
+    }
+
+    fn disconnect(&self) {
+        self.state().set_peer_endpoint(None);
+        self.state().clear_error_queue();
+        if registry::is_udp_pcb_explicitly_bound(&self.pcb) {
+            return;
+        }
+
+        registry::unregister_udp_pcb(&self.pcb);
+        self.state().set_local_endpoint(None);
+    }
+
+    fn send_reader(
+        &self,
+        src: &mut (impl Read + IoBuf),
+        to: Option<SocketAddrEx>,
+        flags: SendFlags,
+    ) -> KResult<usize> {
+        if self.state().is_write_shutdown() {
+            return Err(KError::BrokenPipe);
+        }
+
+        let remote_endpoint = match to {
+            Some(addr) => IpEndpoint::from(addr.into_ip()?),
+            None => self
+                .remote_endpoint()
+                .map(|(endpoint, _)| endpoint)
+                .map_err(|_| KError::from(LinuxError::EDESTADDRREQ))?,
+        };
+        validate_remote_endpoint(remote_endpoint)?;
+        let allow_broadcast = self.state().broadcast();
+        if matches!(&remote_endpoint.addr, IpAddress::Ipv4(addr) if addr.is_broadcast())
+            && !allow_broadcast
+        {
+            return Err(KError::from(LinuxError::EACCES));
+        }
+
+        if self.state().local_endpoint().is_none() {
+            self.bind_ephemeral()?;
+        }
+
+        let payload_len = src.remaining();
+        if payload_len > UDP_MAX_PAYLOAD_LEN {
+            return Err(LinuxError::EMSGSIZE.into());
+        }
+        let packet_len = IPV4_HEADER_LEN + UDP_HEADER_LEN + payload_len;
+        let mut packet = Some(vec![0u8; packet_len]);
+        src.read_exact(
+            packet
+                .as_mut()
+                .and_then(|packet| packet.get_mut(IPV4_HEADER_LEN + UDP_HEADER_LEN..))
+                .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?,
+        )?;
+        self.state()
+            .send_poller_with_nonblocking(self, flags.nonblocking(), || {
+                let bound_source_addr = self
+                    .state()
+                    .local_endpoint()
+                    .and_then(|local| (!local.addr.is_unspecified()).then_some(local.addr));
+                SERVICE.prepare_and_send_ipv4_packet(
+                    bound_source_addr,
+                    &remote_endpoint.addr,
+                    self.state().bound_dev_if(),
+                    allow_broadcast,
+                    &mut packet,
+                    |packet, source_addr, destination, route_mtu| {
+                        let mtu_discovery = *self.pcb.mtu_discovery.read();
+                        let dont_fragment =
+                            should_set_dont_fragment(mtu_discovery, packet_len, route_mtu);
+                        self.write_datagram(
+                            packet,
+                            IpEndpoint {
+                                addr: destination,
+                                ..remote_endpoint
+                            },
+                            source_addr,
+                            dont_fragment,
+                        )
+                    },
+                )?;
+                network_poller().notify_and_assist(PollReason::Tx);
+                Ok(payload_len)
+            })
+    }
+
+    fn write_datagram(
+        &self,
+        packet: &mut [u8],
+        remote_endpoint: IpEndpoint,
+        source_addr: IpAddress,
+        dont_fragment: bool,
+    ) -> KResult {
+        let local = self
+            .state()
+            .local_endpoint()
+            .ok_or(KError::from(LinuxError::EDESTADDRREQ))?;
+        let source_port = local.port;
+        let ttl = *self.pcb.ttl.read();
+        let (src_addr, dst_addr) = ipv4_pair(source_addr, remote_endpoint.addr)?;
+        write_udp_header(
+            packet
+                .get_mut(IPV4_HEADER_LEN..)
+                .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?,
+            src_addr,
+            dst_addr,
+            source_port,
+            remote_endpoint.port,
+        )
+        .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))?;
+        ipv4::write_ipv4_packet_header(
+            packet,
+            src_addr,
+            dst_addr,
+            ipv4::PROTOCOL_UDP,
+            ttl,
+            dont_fragment,
+        )
+        .ok_or_else(|| KError::from(LinuxError::EMSGSIZE))
+    }
+
+    fn recv_payload(
+        &self,
+        dst: &mut (impl Write + IoBufMut),
+        from: Option<&mut SocketAddrEx>,
+        flags: RecvFlags,
+        out_flags: Option<&mut RecvFlags>,
+    ) -> KResult<usize> {
+        if let Some(error) = self.state().take_socket_error() {
+            return Err(error);
+        }
+        if self.state().is_read_shutdown() {
+            return Ok(0);
+        }
+
+        let mode = recv_mode_from_flags(flags);
+        let datagram = match self.try_recv_datagram(mode) {
+            Some(datagram) => datagram,
+            None => {
+                network_poller().assist_once();
+                self.try_recv_datagram(mode).ok_or(KError::WouldBlock)?
+            }
+        };
+
+        if let Some(remote_addr) = from {
+            *remote_addr = SocketAddrEx::Ip(datagram.remote_addr);
+        }
+
+        copy_udp_payload_to(datagram.payload.as_slice(), dst, flags, out_flags)
+    }
+
+    fn try_recv_datagram(&self, mode: RecvMode) -> Option<UdpDatagram> {
+        self.pcb.recv_datagram(mode)
+    }
+
+    fn recv_error_msg(&self, msg: &mut RecvErrorMsg<'_>) -> KResult<usize> {
+        network_poller().assist_once();
+        let error = if msg.flags.contains(RecvFlags::PEEK) {
+            self.state().peek_error()
+        } else {
+            self.state().pop_error()
+        };
+        let Some(error) = error else {
+            return Err(KError::WouldBlock);
+        };
+        let QueuedUdpError {
+            payload,
+            addr,
+            ancillary: recv_error,
+        } = error;
+
+        if let Some(from) = msg.from.as_deref_mut() {
+            *from = SocketAddrEx::Ip(addr);
+        }
+        if let Some(ancillary) = msg.ancillary.as_deref_mut() {
+            ancillary.push(Arc::new(KernelAncillaryData::IpError(recv_error)));
+        }
+
+        Ok(copy_udp_error_payload(&payload, msg))
+    }
+}
+
+impl Configurable for UdpSocket {
+    fn get_option_inner(&self, opt: &mut GetSocketOption) -> KResult<OptionHandled> {
+        if let GetSocketOption::Error(error) = opt {
+            network_poller().assist_once();
+            **error = self.state().consume_socket_error();
+            return Ok(OptionHandled::Yes);
+        }
+        if self.state().get_option_inner(opt)?.is_yes() {
+            return Ok(OptionHandled::Yes);
+        }
+        match opt {
+            GetSocketOption::Ttl(ttl) => {
+                **ttl = *self.pcb.ttl.read();
+            }
+            GetSocketOption::SendBuffer(size) => {
+                **size = UDP_TX_BUF_LEN;
+            }
+            GetSocketOption::ReceiveBuffer(size) => {
+                **size = UDP_RX_BUF_LEN;
+            }
+            GetSocketOption::RecvErr(recv_err) => {
+                **recv_err = self.state().recv_err_enabled();
+            }
+            GetSocketOption::MtuDiscover(mtu_discovery) => {
+                **mtu_discovery = *self.pcb.mtu_discovery.read();
+            }
+            _ => return Ok(OptionHandled::No),
+        }
+        Ok(OptionHandled::Yes)
+    }
+
+    fn set_option_inner(&self, opt: SetSocketOption) -> KResult<OptionHandled> {
+        if self.state().set_option_inner(opt)?.is_yes() {
+            return Ok(OptionHandled::Yes);
+        }
+        match opt {
+            SetSocketOption::Ttl(ttl) => {
+                if *ttl == 0 {
+                    return Err(KError::InvalidInput);
+                }
+                *self.pcb.ttl.write() = *ttl;
+            }
+            SetSocketOption::RecvErr(recv_err) => {
+                self.state().set_recv_err(*recv_err);
+            }
+            SetSocketOption::MtuDiscover(mtu_discovery) => {
+                if *mtu_discovery > IP_PMTUDISC_OMIT {
+                    return Err(KError::InvalidInput);
+                }
+                *self.pcb.mtu_discovery.write() = *mtu_discovery;
+            }
+            _ => return Ok(OptionHandled::No),
+        }
+        Ok(OptionHandled::Yes)
+    }
+}
+
+impl SocketOps for UdpSocket {
+    /// Returns the `SO_TYPE` reported for this socket.
+    fn socket_type(&self) -> i32 {
+        linux_raw_sys::net::SOCK_DGRAM as i32
+    }
+
+    fn socket_family(&self) -> i32 {
+        linux_raw_sys::net::AF_INET as i32
+    }
+
+    fn socket_protocol(&self) -> i32 {
+        linux_raw_sys::net::IPPROTO_UDP as i32
+    }
+
+    fn bind(&self, local_addr: SocketAddrEx) -> KResult {
+        let local_addr = local_addr.into_ip()?;
+        if !matches!(local_addr, SocketAddr::V4(_)) {
+            return Err(KError::from(LinuxError::EAFNOSUPPORT));
+        }
+
+        if local_addr.port() == 0 {
+            if self.state().local_endpoint().is_some() {
+                k_bail!(InvalidInput, "already bound");
+            }
+
+            let reuse_address = self.state().reuse_address();
+            let endpoint = registry::bind_udp_explicit_ephemeral_pcb(
+                self.pcb.clone(),
+                local_addr.ip().into(),
+                reuse_address,
+            )?;
+
+            info!(
+                "UDP socket: bound on {}",
+                registry::listen_endpoint(endpoint)
+            );
+            return Ok(());
+        }
+
+        self.bind_endpoint(IpEndpoint::from(local_addr))
+    }
+
+    fn connect(&self, remote_addr: SocketAddrEx, _options: ConnectOptions) -> KResult {
+        if matches!(remote_addr, SocketAddrEx::Unspecified) {
+            self.disconnect();
+            debug!("UDP socket: disconnected");
+            return Ok(());
+        }
+
+        let remote_addr = remote_addr.into_ip()?;
+        if !matches!(remote_addr, SocketAddr::V4(_)) {
+            return Err(KError::from(LinuxError::EAFNOSUPPORT));
+        }
+        if self.state().local_endpoint().is_none() {
+            self.bind_ephemeral()?;
+        }
+
+        let mut remote_endpoint = IpEndpoint::from(remote_addr);
+        validate_remote_endpoint(remote_endpoint)?;
+        let source = self
+            .state()
+            .local_endpoint()
+            .and_then(|local| (!local.addr.is_unspecified()).then_some(local.addr));
+        let (source_addr, destination) =
+            SERVICE.resolve_ip_output(remote_endpoint.addr, source, self.state().bound_dev_if())?;
+        remote_endpoint.addr = destination;
+        self.state()
+            .set_peer_endpoint(Some((remote_endpoint, source_addr)));
+
+        debug!("UDP socket: connected to {}", remote_endpoint);
+        Ok(())
+    }
+
+    fn send(&self, mut src: impl Read + IoBuf, options: SendOptions) -> KResult<usize> {
+        let SendOptions {
+            to,
+            flags,
+            ancillary: _,
+            sender_credentials: _,
+            opener_cred: _,
+        } = options;
+        let initial_len = src.remaining();
+        self.send_reader(&mut src, to, flags)?;
+        Ok(initial_len)
+    }
+
+    fn recv(&self, mut dst: impl Write + IoBufMut, options: RecvOptions) -> KResult<usize> {
+        let RecvOptions {
+            mut from,
+            flags,
+            ancillary,
+            mut out_flags,
+            ..
+        } = options;
+        if !flags.contains(RecvFlags::ERROR_QUEUE) {
+            return self
+                .state()
+                .recv_poller_with_nonblocking(self, flags.nonblocking(), || {
+                    self.recv_payload(
+                        &mut dst,
+                        from.as_deref_mut(),
+                        flags,
+                        out_flags.as_deref_mut(),
+                    )
+                });
+        }
+
+        let mut data = vec![0; dst.remaining_mut().min(UDP_RX_BUF_LEN)];
+        let mut error_msg = RecvErrorMsg {
+            data: &mut data,
+            from,
+            flags,
+            ancillary,
+            out_flags,
+        };
+        self.state()
+            .recv_poller_with_nonblocking(self, flags.nonblocking(), || {
+                let recv = self.recv_error_msg(&mut error_msg)?;
+                let write_len = recv.min(error_msg.data.len());
+                dst.write_all(&error_msg.data[..write_len])?;
+                Ok(recv)
+            })
+    }
+
+    fn local_addr(&self) -> KResult<SocketAddrEx> {
+        self.state()
+            .local_endpoint()
+            .map(Into::into)
+            .map(SocketAddrEx::Ip)
+            .ok_or(KError::NotConnected)
+    }
+
+    fn peer_addr(&self) -> KResult<SocketAddrEx> {
+        self.remote_endpoint()
+            .map(|it| it.0.into())
+            .map(SocketAddrEx::Ip)
+    }
+
+    fn shutdown(&self, how: Shutdown) -> KResult {
+        self.state().shutdown(how);
+        network_poller().assist_once();
+        debug!("UDP socket: shutting down");
+        Ok(())
+    }
+
+    fn queue_lengths(&self) -> KResult<Option<QueueLengths>> {
+        // `udp_ioctl(SIOCINQ)` reports `first_packet_length`, the payload
+        // length of the datagram at the head of the receive queue; an empty
+        // queue reports 0. `SIOCOUTQ` reports `sk_wmem_alloc` less its
+        // baseline reference, and this send path hands each datagram to the
+        // device before `send` returns, so nothing is left charged to the
+        // socket.
+        let inq = self.pcb.head_datagram_len().unwrap_or(0);
+        Ok(Some(QueueLengths::from_bytes(0, inq)))
+    }
+}
+
+fn validate_remote_endpoint(endpoint: IpEndpoint) -> KResult {
+    if !matches!(endpoint.addr, IpAddress::Ipv4(_)) {
+        return Err(KError::from(LinuxError::EAFNOSUPPORT));
+    }
+    if endpoint.port == 0 {
+        k_bail!(InvalidInput, "invalid address");
+    }
+    Ok(())
+}
+
+fn should_set_dont_fragment(mtu_discovery: u8, packet_len: usize, path_mtu: Option<usize>) -> bool {
+    match mtu_discovery {
+        IP_PMTUDISC_DO | IP_PMTUDISC_PROBE => true,
+        IP_PMTUDISC_WANT => path_mtu.is_none_or(|mtu| packet_len <= mtu),
+        IP_PMTUDISC_DONT | IP_PMTUDISC_INTERFACE | IP_PMTUDISC_OMIT => false,
+        _ => false,
+    }
+}
+
+fn recv_mode_from_flags(flags: RecvFlags) -> RecvMode {
+    if flags.contains(RecvFlags::PEEK) {
+        RecvMode::Peek
+    } else {
+        RecvMode::Consume
+    }
+}
+
+fn copy_udp_error_payload(payload: &[u8], msg: &mut RecvErrorMsg<'_>) -> usize {
+    let write_len = payload.len().min(msg.data.len());
+    msg.data[..write_len].copy_from_slice(&payload[..write_len]);
+    if write_len < payload.len()
+        && let Some(out_flags) = msg.out_flags.as_deref_mut()
+    {
+        *out_flags |= RecvFlags::TRUNCATE;
+    }
+
+    if msg.flags.contains(RecvFlags::TRUNCATE) {
+        payload.len()
+    } else {
+        write_len
+    }
+}
+
+fn copy_udp_payload_to(
+    payload: &[u8],
+    dst: &mut (impl Write + IoBufMut),
+    flags: RecvFlags,
+    out_flags: Option<&mut RecvFlags>,
+) -> KResult<usize> {
+    let write_len = payload.len().min(dst.remaining_mut());
+    dst.write_all(&payload[..write_len])?;
+    if write_len < payload.len()
+        && let Some(out_flags) = out_flags
+    {
+        *out_flags |= RecvFlags::TRUNCATE;
+    }
+
+    if flags.contains(RecvFlags::TRUNCATE) {
+        Ok(payload.len())
+    } else {
+        Ok(write_len)
+    }
+}
+
+impl Pollable for UdpSocket {
+    fn poll(&self) -> IoEvents {
+        network_poller().assist_once();
+        let mut events = IoEvents::empty();
+        let can_receive = self.pcb.has_recv_data()
+            || self.state().has_pending_error()
+            || self.state().has_socket_error();
+        events.set(IoEvents::IN, can_receive);
+        events.set(
+            IoEvents::OUT,
+            !self.state().is_write_shutdown() && SERVICE.can_send_ip_packet(),
+        );
+        self.state().readiness(events)
+    }
+
+    fn register(
+        &self,
+        context: &mut PollContext<'_>,
+        events: IoEvents,
+    ) -> Result<(), PollRegisterError> {
+        if events.intersects(IoEvents::OUT | IoEvents::WRNORM | IoEvents::WRBAND) {
+            self.state().register_tx_waker(context)?;
+        }
+        // RX processing runs independently through NetRx and the task poller.
+        // Enqueue, errors and shutdown notify this socket's wait sets, so read
+        // waiters need no device RX or shared protocol-timer subscription.
+        if events.intersects(
+            IoEvents::IN
+                | IoEvents::RDNORM
+                | IoEvents::RDBAND
+                | IoEvents::OUT
+                | IoEvents::WRNORM
+                | IoEvents::WRBAND
+                | IoEvents::ERR
+                | IoEvents::HUP
+                | IoEvents::RDHUP,
+        ) {
+            self.state().register_waiter(context, events)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(&mut self) {
+        // Drop cannot report shutdown errors and must still unregister the PCB.
+        let _ = self.shutdown(Shutdown::Both);
+        registry::unregister_udp_pcb(&self.pcb);
+    }
+}
+
+unittest::path_mod_test!(tests, "../../../ut-tests/transport/udp/socket/tests.rs");

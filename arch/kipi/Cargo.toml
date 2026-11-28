@@ -1,0 +1,42 @@
+[package]
+name = "kipi"
+description = "X-Kernel Inter-Processor Communication API"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+smp = []
+reschedule = []
+timer-reprogram = []
+
+[dependencies]
+kalloc-types.workspace = true
+kerrno.workspace = true
+kcompletion.workspace = true
+kiface-task-wait-api.workspace = true
+kiface-cpu-api.workspace = true
+kiface-task-api.workspace = true
+kiface-time-api.workspace = true
+bitflags.workspace = true
+kiface.workspace = true
+karch.workspace = true
+khal.workspace = true
+kirq = { workspace = true }
+ktime_types.workspace = true
+kcpu_id_map.workspace = true
+kspin.workspace = true
+lazyinit.workspace = true
+log.workspace = true
+memaddr.workspace = true
+page_table.workspace = true
+kcpu_slot.workspace = true
+unittest.workspace = true
+kbuild_config.workspace = true
+
+[lints]
+workspace = true

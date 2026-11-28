@@ -1,0 +1,26 @@
+[package]
+name = "bpffs"
+description = "BPF virtual filesystem support for X-Kernel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+anon_inodefs.workspace = true
+kcgroup.workspace = true
+kbpf.workspace = true
+kprocess.workspace = true
+hashbrown.workspace = true
+kerrno.workspace = true
+unittest.workspace = true
+kcred.workspace = true
+kpoll.workspace = true
+ksync.workspace = true
+kvfs.workspace = true
+macros.workspace = true
+
+[lints]
+workspace = true
